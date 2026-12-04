@@ -155,6 +155,56 @@ doctor_check_profile() {
   return 0
 }
 
+doctor_check_repository_hash() {
+  local local_fmt remote_fmt cached_fmt
+  local_fmt="$(git_local_object_format 2>/dev/null || true)"
+  if [ -n "$local_fmt" ]; then
+    doctor_ok "Local hash algorithm: $(git_object_format_label "$local_fmt")"
+  else
+    doctor_warn "Local hash algorithm could not be read"
+    return 0
+  fi
+
+  if [ "$local_fmt" = "sha256" ]; then
+    if git_version_at_least 2 30; then
+      doctor_ok "git supports SHA-256 repositories (2.30+)"
+    else
+      doctor_bad "SHA-256 repositories need git 2.30 or newer"
+    fi
+  fi
+
+  local remote_url
+  remote_url="$(git_current_remote 2>/dev/null || true)"
+  [ -n "$remote_url" ] || {
+    doctor_warn "No origin remote, so the remote hash algorithm was not checked"
+    return 0
+  }
+
+  cached_fmt="$(git_cached_remote_object_format "$remote_url" 2>/dev/null || true)"
+  if [ -n "$cached_fmt" ] && [ "$cached_fmt" != "$local_fmt" ]; then
+    doctor_bad "Hash mismatch: local is $(git_object_format_label "$local_fmt"), origin is $(git_object_format_label "$cached_fmt")"
+    return 0
+  fi
+
+  remote_fmt="$(git_resolve_remote_object_format "$remote_url" 2>/dev/null || true)"
+  if [ -z "$remote_fmt" ]; then
+    if [ -n "$cached_fmt" ]; then
+      doctor_ok "Origin hash algorithm (cached): $(git_object_format_label "$cached_fmt")"
+    else
+      doctor_warn "Origin hash algorithm could not be read (no network or no access)"
+    fi
+    return 0
+  fi
+
+  if [ "$remote_fmt" = "$local_fmt" ]; then
+    doctor_ok "Origin hash algorithm matches: $(git_object_format_label "$remote_fmt")"
+  else
+    doctor_bad "Hash mismatch: local is $(git_object_format_label "$local_fmt"), origin is $(git_object_format_label "$remote_fmt")"
+    printf '        fix: gauth clone <ssh-url> into a fresh directory\n' >&2
+  fi
+  return 0
+}
+
 doctor_run() {
   local test_connection=0
   local fix=0
@@ -244,6 +294,7 @@ doctor_run() {
   ui_section "Repository"
   if git_is_repo; then
     doctor_ok "Current directory is a git repository ($(git_repo_summary))"
+    doctor_check_repository_hash
     if git_pre_push_hook_installed; then
       doctor_ok "Pre-push profile guard is installed"
     else

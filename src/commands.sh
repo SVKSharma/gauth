@@ -20,8 +20,13 @@ Usage:
 init options:
   --profile NAME   Use an existing gauth profile
   --repo URL       GitHub repository URL (HTTPS or SSH)
+  --hash FORMAT    auto | sha1 | sha256 (default: auto-detect from GitHub)
   --yes            Apply without confirmation prompts
   --no-test        Skip the ssh -T connection test
+
+GitHub fixes a repository's hash algorithm when the repository is created.
+gauth reads it from the remote and configures the local repository to match;
+--hash is only a fallback for when the remote cannot be reached.
 
 clone options:
   --profile NAME   Clone with an existing gauth profile
@@ -89,6 +94,7 @@ repo_apply() {
   local repo_url="$2"
   local assume_yes="${3:-0}"
   local do_test="${4:-1}"
+  local hash_override="${5:-}"
 
   git_require || return 1
   profile_require "$profile_name" || return 1
@@ -150,12 +156,61 @@ repo_apply() {
     [ -n "$target_branch" ] || target_branch="$SETTING_DEFAULT_BRANCH"
   fi
 
+  # Resolve the hash algorithm before writing anything. GitHub's value is
+  # authoritative because a repository's algorithm is fixed at creation; the
+  # setting and --hash only fill in when detection is impossible.
+  local remote_hash="" remote_hash_source="detected"
+  local local_hash="" needs_rehash=0
+  remote_hash="$(git_resolve_remote_object_format "$remote_url" 2>/dev/null || true)"
+  if [ -z "$remote_hash" ] && [ "$repo_url" != "$remote_url" ]; then
+    remote_hash="$(git_resolve_remote_object_format "$repo_url" 2>/dev/null || true)"
+  fi
+  if [ -z "$remote_hash" ]; then
+    remote_hash_source="fallback"
+    if [ -n "$hash_override" ] && [ "$hash_override" != "auto" ]; then
+      remote_hash="$hash_override"
+      remote_hash_source="--hash"
+    elif [ "$SETTING_DEFAULT_HASH_ALGORITHM" != "auto" ]; then
+      remote_hash="$SETTING_DEFAULT_HASH_ALGORITHM"
+      remote_hash_source="settings"
+    else
+      remote_hash="$(git_default_object_format)"
+      remote_hash_source="git default"
+    fi
+  elif [ -n "$hash_override" ] && [ "$hash_override" != "auto" ] && [ "$hash_override" != "$remote_hash" ]; then
+    ui_warn "--hash $hash_override conflicts with GitHub ($(git_object_format_label "$remote_hash")); using GitHub's algorithm."
+  fi
+  validate_hash_algorithm "$remote_hash" || remote_hash="sha1"
+
+  if [ "$remote_hash" = "sha256" ] && ! git_version_at_least 2 30; then
+    ui_error "This git ($(git --version 2>/dev/null || printf 'unknown')) cannot work with SHA-256 repositories."
+    ui_info "SHA-256 repositories need git 2.30 or newer. Upgrade git, then run gauth again."
+    return 1
+  fi
+
+  if [ "$needs_init" -eq 0 ]; then
+    local_hash="$(git_local_object_format 2>/dev/null || printf 'sha1')"
+    if [ "$local_hash" != "$remote_hash" ]; then
+      if git_has_commits; then
+        ui_section "Hash algorithm mismatch"
+        git_object_format_mismatch_help "$local_hash" "$remote_hash"
+        return 1
+      fi
+      needs_rehash=1
+    fi
+  fi
+
   ui_section "Repository plan"
   ui_kv "Profile" "$profile_name"
   ui_kv "GitHub repository" "$owner/$repo"
   ui_kv "Git name" "$PROFILE_GIT_NAME"
   ui_kv "Email" "$PROFILE_EMAIL"
   ui_kv "Remote" "$remote_url"
+  if [ "$remote_hash_source" = "detected" ]; then
+    ui_kv "Hash algorithm" "$(git_object_format_label "$remote_hash") (detected from GitHub)"
+  else
+    ui_kv "Hash algorithm" "$(git_object_format_label "$remote_hash") (${remote_hash_source}; could not read GitHub)"
+  fi
   if [ "$needs_init" -eq 1 ]; then
     ui_kv "Repository" "will be initialized on '$target_branch'"
     ui_hint "This folder is not a git repository yet; gauth will run git init."
@@ -167,6 +222,10 @@ repo_apply() {
     if [ "$current_origin" != "$remote_url" ] && [ "$current_origin" != "none" ]; then
       ui_info "Origin will be updated to use the '$profile_name' alias."
     fi
+    if [ "$needs_rehash" -eq 1 ]; then
+      ui_kv "Local objects" "$(git_object_format_label "$local_hash") (empty; will be reinitialized)"
+      ui_warn "This repository has no commits yet, so gauth can switch it to $(git_object_format_label "$remote_hash") safely."
+    fi
   fi
 
   if [ "$assume_yes" -eq 0 ]; then
@@ -177,11 +236,22 @@ repo_apply() {
   fi
 
   if [ "$needs_init" -eq 1 ]; then
-    if ! git_init_repo "$SETTING_DEFAULT_BRANCH"; then
+    if ! git_init_repo "$SETTING_DEFAULT_BRANCH" "$remote_hash"; then
       ui_error "Could not initialize the git repository."
       return 1
     fi
-    ui_success "Git repository initialized (branch: $SETTING_DEFAULT_BRANCH)."
+    ui_success "Git repository initialized on '$SETTING_DEFAULT_BRANCH' ($(git_object_format_label "$remote_hash"))."
+  elif [ "$needs_rehash" -eq 1 ]; then
+    GAUTH_REINIT_BACKUP=""
+    if ! git_reinit_empty_repo "$remote_hash" "$target_branch"; then
+      ui_error "Could not switch the repository to $(git_object_format_label "$remote_hash")."
+      return 1
+    fi
+    ui_success "Repository switched to $(git_object_format_label "$remote_hash")."
+    if [ -n "$GAUTH_REINIT_BACKUP" ]; then
+      ui_dim "Old .git saved at: $GAUTH_REINIT_BACKUP"
+      ui_dim "Re-stage your files (git add .) before the first commit."
+    fi
   fi
 
   if ! git_set_local_identity "$PROFILE_GIT_NAME" "$PROFILE_EMAIL"; then
@@ -191,6 +261,11 @@ repo_apply() {
   if ! git_set_remote "$remote_url"; then
     ui_error "Could not set remote.origin.url."
     return 1
+  fi
+  # Cache the remote's algorithm next to the remote it belongs to. GitHub never
+  # changes it, so the guard can check offline.
+  if [ "$remote_hash_source" = "detected" ]; then
+    git_cache_remote_object_format "$remote_url" "$remote_hash" >/dev/null 2>&1 || true
   fi
   git_set_gauth_profile "$profile_name" || true
 
@@ -206,6 +281,7 @@ repo_apply() {
   ui_kv "user.name" "$(git_local_config user.name)"
   ui_kv "user.email" "$(git_local_config user.email)"
   ui_kv "remote.origin.url" "$(git_current_remote)"
+  ui_kv "Hash algorithm" "$(git_object_format_label "$(git_local_object_format 2>/dev/null || printf '')")"
 
   if [ "$do_test" -eq 1 ]; then
     # A passphrase-protected key must be unlocked before a BatchMode test.
@@ -434,12 +510,19 @@ cmd_clone() {
 
   local clone_url
   clone_url="$(git_remote_url "$PROFILE_ALIAS" "$owner" "$repo")"
+  # A clone always inherits GitHub's hash algorithm, so show it to reassure the
+  # user (and to explain later why the local format is what it is).
+  local clone_hash=""
+  clone_hash="$(git_resolve_remote_object_format "$clone_url" 2>/dev/null || true)"
   ui_section "Clone plan"
   ui_kv "Repository" "$owner/$repo"
   ui_kv "Profile" "$profile_name"
   ui_kv "SSH alias" "$PROFILE_ALIAS"
   ui_kv "Clone URL" "$clone_url"
   ui_kv "Destination" "$dir"
+  if [ -n "$clone_hash" ]; then
+    ui_kv "Hash algorithm" "$(git_object_format_label "$clone_hash") (detected from GitHub)"
+  fi
   if [ "$assume_yes" -eq 0 ]; then
     ui_confirm "Clone this repository now?" yes || {
       ui_info "Cancelled."
@@ -458,6 +541,12 @@ cmd_clone() {
     return 1
   fi
   ui_success "Cloned $owner/$repo into $dir"
+
+  # The clone already has the right format; record it so the guard and doctor
+  # do not need to ask the network again.
+  if [ -n "$clone_hash" ]; then
+    ( cd "$dir" && git_cache_remote_object_format "$clone_url" "$clone_hash" ) >/dev/null 2>&1 || true
+  fi
 
   local rc=0
   ( cd "$dir" && repo_apply "$profile_name" "$clone_url" 1 "$do_test" ) || rc=$?
@@ -478,6 +567,7 @@ cmd_init() {
   local repo_url=""
   local assume_yes=0
   local do_test=1
+  local hash_override=""
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -495,6 +585,18 @@ cmd_init() {
           return 2
         }
         repo_url="$2"
+        shift 2
+        ;;
+      --hash)
+        [ "$#" -ge 2 ] || {
+          ui_error "--hash needs a value: auto, sha1, or sha256."
+          return 2
+        }
+        if ! validate_hash_algorithm "$2"; then
+          ui_error "Invalid --hash value: $2 (use auto, sha1, or sha256)."
+          return 2
+        fi
+        hash_override="$2"
         shift 2
         ;;
       --yes|-y) assume_yes=1; shift ;;
@@ -515,7 +617,7 @@ cmd_init() {
     profile_name="$(profile_pick "Profile for this repository" 1)" || return 1
   fi
 
-  repo_apply "$profile_name" "$repo_url" "$assume_yes" "$do_test"
+  repo_apply "$profile_name" "$repo_url" "$assume_yes" "$do_test" "$hash_override"
 }
 
 cmd_profile() {

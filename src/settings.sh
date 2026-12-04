@@ -25,6 +25,7 @@ settings_menu() {
       "Default key type: $SETTING_DEFAULT_KEY_TYPE" \
       "Default alias prefix: $SETTING_DEFAULT_ALIAS_PREFIX" \
       "Default branch: $SETTING_DEFAULT_BRANCH" \
+      "Hash algorithm: $SETTING_DEFAULT_HASH_ALGORITHM" \
       "Copy public key to clipboard: $SETTING_COPY_PUBLIC_KEY" \
       "Automatically start ssh-agent: $SETTING_AUTO_START_AGENT" \
       "$UI_BACK_LABEL")" || return 0
@@ -59,6 +60,27 @@ settings_menu() {
             ui_success "Default branch updated."
           else
             ui_error "Invalid branch name."
+          fi
+        fi
+        ;;
+      "Hash algorithm:"*)
+        if value="$(ui_choose "Default hash algorithm" \
+          "auto (detect from GitHub, recommended)" \
+          "sha1 (only when GitHub cannot be reached)" \
+          "sha256 (only when GitHub cannot be reached)" \
+          "$UI_BACK_LABEL")"; then
+          if [ "$value" = "$UI_BACK_LABEL" ]; then
+            continue
+          fi
+          case "$value" in
+            auto*) value="auto" ;;
+            sha1*) value="sha1" ;;
+            sha256*) value="sha256" ;;
+          esac
+          if settings_set default_hash_algorithm "$value"; then
+            ui_success "Hash algorithm setting updated."
+          else
+            ui_error "Could not update the setting."
           fi
         fi
         ;;

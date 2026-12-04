@@ -6,6 +6,7 @@ SETTING_DEFAULT_ALIAS_PREFIX="$GAUTH_DEFAULT_ALIAS_PREFIX"
 SETTING_DEFAULT_BRANCH="$GAUTH_DEFAULT_BRANCH"
 SETTING_COPY_PUBLIC_KEY="$GAUTH_DEFAULT_COPY_KEY"
 SETTING_AUTO_START_AGENT="$GAUTH_DEFAULT_AUTO_AGENT"
+SETTING_DEFAULT_HASH_ALGORITHM="$GAUTH_DEFAULT_HASH_ALGORITHM"
 
 config_init() {
   gauth_ensure_dir "$GAUTH_CONFIG_HOME" 700 || gauth_die "Cannot create $GAUTH_CONFIG_HOME"
@@ -53,6 +54,7 @@ settings_load() {
   SETTING_DEFAULT_BRANCH="$GAUTH_DEFAULT_BRANCH"
   SETTING_COPY_PUBLIC_KEY="$GAUTH_DEFAULT_COPY_KEY"
   SETTING_AUTO_START_AGENT="$GAUTH_DEFAULT_AUTO_AGENT"
+  SETTING_DEFAULT_HASH_ALGORITHM="$GAUTH_DEFAULT_HASH_ALGORITHM"
 
   [ -f "$GAUTH_SETTINGS_FILE" ] || return 0
 
@@ -75,6 +77,9 @@ settings_load() {
         ;;
       auto_start_agent)
         case "$value" in true|false) SETTING_AUTO_START_AGENT="$value" ;; esac
+        ;;
+      default_hash_algorithm)
+        validate_hash_algorithm "$value" && SETTING_DEFAULT_HASH_ALGORITHM="$value"
         ;;
     esac
   done <"$GAUTH_SETTINGS_FILE"
@@ -102,6 +107,7 @@ settings_save() {
     printf 'default_branch=%s\n' "$SETTING_DEFAULT_BRANCH"
     printf 'copy_public_key=%s\n' "$SETTING_COPY_PUBLIC_KEY"
     printf 'auto_start_agent=%s\n' "$SETTING_AUTO_START_AGENT"
+    printf 'default_hash_algorithm=%s\n' "$SETTING_DEFAULT_HASH_ALGORITHM"
   } >"$tmp" || return 1
   chmod 600 "$tmp" 2>/dev/null || true
   mv "$tmp" "$GAUTH_SETTINGS_FILE" || return 1
@@ -125,6 +131,10 @@ settings_set() {
       validate_branch_name "$value" || return 1
       SETTING_DEFAULT_BRANCH="$value"
       ;;
+    default_hash_algorithm)
+      validate_hash_algorithm "$value" || return 1
+      SETTING_DEFAULT_HASH_ALGORITHM="$value"
+      ;;
     copy_public_key)
       case "$value" in true|false) SETTING_COPY_PUBLIC_KEY="$value" ;; *) return 1 ;; esac
       ;;
@@ -140,6 +150,7 @@ settings_show() {
   ui_kv "Key type" "$SETTING_DEFAULT_KEY_TYPE"
   ui_kv "Alias prefix" "$SETTING_DEFAULT_ALIAS_PREFIX"
   ui_kv "Default branch" "$SETTING_DEFAULT_BRANCH"
+  ui_kv "Hash algorithm" "$SETTING_DEFAULT_HASH_ALGORITHM"
   ui_kv "Copy public key" "$SETTING_COPY_PUBLIC_KEY"
   ui_kv "Auto-start agent" "$SETTING_AUTO_START_AGENT"
 }

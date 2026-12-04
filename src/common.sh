@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Shared constants and small, dependency-free helpers.
 
-GAUTH_VERSION="0.1.1"
+GAUTH_VERSION="0.1.2"
 GAUTH_PROGRAM="gauth"
 GAUTH_DEFAULT_HOST="github.com"
 GAUTH_DEFAULT_KEY_TYPE="ed25519"
@@ -9,6 +9,7 @@ GAUTH_DEFAULT_ALIAS_PREFIX="github.com-"
 GAUTH_DEFAULT_BRANCH="main"
 GAUTH_DEFAULT_COPY_KEY="true"
 GAUTH_DEFAULT_AUTO_AGENT="true"
+GAUTH_DEFAULT_HASH_ALGORITHM="auto"
 
 # The path globals are populated by gauth_init_paths. Environment overrides
 # (GAUTH_CONFIG_HOME, GAUTH_STATE_HOME, GAUTH_SSH_DIR, GAUTH_SSH_CONFIG) are
@@ -203,6 +204,16 @@ validate_branch_name() {
     *..*|*' '*|*'~'*|*'^'*|*':'*|*'?'*|*'*'*|*'['*|*'\'*) return 1 ;;
   esac
   return 0
+}
+
+# "auto" means: detect the algorithm from the GitHub repository. "sha1" and
+# "sha256" only act as a fallback when detection is impossible, because a
+# repository's hash algorithm can never differ from what GitHub reports.
+validate_hash_algorithm() {
+  case "${1:-}" in
+    auto|sha1|sha256) return 0 ;;
+  esac
+  return 1
 }
 
 validate_repo_part() {

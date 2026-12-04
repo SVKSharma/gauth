@@ -133,6 +133,13 @@ FAKE
 printf '%s\n' "$*" >>"${FAKE_GIT_LOG:-/dev/null}"
 is_repo="${FAKE_GIT_IS_REPO:-0}"
 
+# git_* helpers call `git -c key=value <command>`; drop the option pairs so the
+# dispatch below sees the real subcommand.
+while [ "${1:-}" = "-c" ] || [ "${1:-}" = "--no-pager" ]; do
+  [ "$1" = "-c" ] && shift
+  shift
+done
+
 fake_config_get() {
   local key="$1" value=""
   case "$key" in
@@ -149,9 +156,32 @@ fake_config_get() {
 case "${1:-}" in
   config)
     if [ "${2:-}" = "--local" ] && [ "${3:-}" = "--get" ]; then
+      case "${4:-}" in
+        gauth.remotehash) [ -n "${FAKE_GIT_REMOTEHASH:-}" ] || exit 1; printf '%s\n' "$FAKE_GIT_REMOTEHASH"; exit 0 ;;
+        gauth.remotehashurl) [ -n "${FAKE_GIT_REMOTEHASHURL:-}" ] || exit 1; printf '%s\n' "$FAKE_GIT_REMOTEHASHURL"; exit 0 ;;
+        init.defaultObjectFormat) [ -n "${FAKE_GIT_INIT_FORMAT:-}" ] || exit 1; printf '%s\n' "$FAKE_GIT_INIT_FORMAT"; exit 0 ;;
+      esac
       fake_config_get "${4:-}"
       exit $?
     fi
+    if [ "${2:-}" = "--get" ]; then
+      case "${3:-}" in
+        init.defaultObjectFormat) [ -n "${FAKE_GIT_INIT_FORMAT:-}" ] || exit 1; printf '%s\n' "$FAKE_GIT_INIT_FORMAT"; exit 0 ;;
+      esac
+      exit 1
+    fi
+    exit 0
+    ;;
+  ls-remote)
+    # Report the object format the way either protocol version does.
+    if [ -n "${FAKE_GIT_REMOTE_FORMAT:-}" ]; then
+      printf 'packet:  upload-pack> object-format=%s\n' "$FAKE_GIT_REMOTE_FORMAT" >&2
+      printf '%s HEAD\n' "0123456789abcdef0123456789abcdef01234567"
+    fi
+    exit 0
+    ;;
+  --version)
+    printf 'git version %s\n' "${FAKE_GIT_VERSION:-2.43.0}"
     exit 0
     ;;
   clone)
@@ -182,6 +212,17 @@ case "${1:-}" in
       --abbrev-ref)
         [ "$is_repo" = 1 ] || exit 1
         printf 'main\n'
+        exit 0
+        ;;
+      --show-object-format)
+        [ "$is_repo" = 1 ] || exit 1
+        printf '%s\n' "${FAKE_GIT_OBJECT_FORMAT:-sha1}"
+        exit 0
+        ;;
+      --verify)
+        [ "$is_repo" = 1 ] || exit 1
+        [ "${FAKE_GIT_HAS_COMMITS:-0}" = "1" ] || exit 1
+        printf 'fakecommit\n'
         exit 0
         ;;
       *) exit 1 ;;
@@ -233,7 +274,7 @@ run_test() {
 test_build_and_cli() {
   pass "build"
   assert_ok "generated script parses" bash -n "$DIST"
-  assert_eq "gauth 0.1.1" "$("$DIST" version)" "version command"
+  assert_eq "gauth 0.1.2" "$("$DIST" version)" "version command"
   local help
   help="$("$DIST" help 2>&1)"
   case "$help" in
@@ -497,6 +538,222 @@ test_alias_urls_and_key_layout() {
   else
     pass "unknown profile is non-fatal"
   fi
+}
+
+# ---------------------------------------------------------------------------
+# Object hash algorithm (SHA-1 vs SHA-256)
+# ---------------------------------------------------------------------------
+
+test_hash_algorithm_helpers() {
+  assert_ok "accept auto" validate_hash_algorithm auto
+  assert_ok "accept sha1" validate_hash_algorithm sha1
+  assert_ok "accept sha256" validate_hash_algorithm sha256
+  assert_fail "reject unknown algorithm" validate_hash_algorithm md5
+
+  assert_eq "sha256" "$(git_object_format_from_text 'packet:  upload-pack> object-format=sha256')" \
+    "parse capability from a packet trace"
+  assert_eq "sha1" "$(git_object_format_from_text 'abc HEAD\0multi_ack side-band object-format=sha1 agent=x')" \
+    "parse capability from a v0 ref advertisement"
+  if git_object_format_from_text 'no capability here' >/dev/null 2>&1; then
+    fail "reject text without a capability"
+  else
+    pass "reject text without a capability"
+  fi
+
+  assert_eq "sha1" "$(git_ref_object_format_from_text '0123456789abcdef0123456789abcdef01234567 HEAD')" \
+    "40-char ref means SHA-1"
+  assert_eq "sha256" "$(git_ref_object_format_from_text '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef HEAD')" \
+    "64-char ref means SHA-256"
+  if git_ref_object_format_from_text 'head HEAD' >/dev/null 2>&1; then
+    fail "reject non-hex ref"
+  else
+    pass "reject non-hex ref"
+  fi
+
+  assert_eq "SHA-256" "$(git_object_format_label sha256)" "sha256 label"
+  assert_eq "SHA-1" "$(git_object_format_label sha1)" "sha1 label"
+  assert_eq "unknown" "$(git_object_format_label "")" "unknown label"
+
+  export FAKE_GIT_VERSION="2.56.1"
+  assert_ok "git 2.56 is at least 2.30" git_version_at_least 2 30
+  assert_fail "git 2.56 is not 99.0" git_version_at_least 99 0
+  export FAKE_GIT_VERSION="2.25.1"
+  assert_fail "git 2.25 is older than 2.30" git_version_at_least 2 30
+  export FAKE_GIT_VERSION="2.30.0"
+  assert_ok "git 2.30 passes the boundary" git_version_at_least 2 30
+  unset FAKE_GIT_VERSION
+}
+
+test_remote_hash_detection() {
+  export FAKE_GIT_IS_REPO=1
+  export FAKE_GIT_DIR="$WORK/hash-repo/.git"
+  mkdir -p "$FAKE_GIT_DIR"
+
+  export FAKE_GIT_REMOTE_FORMAT="sha256"
+  assert_eq "sha256" "$(git_remote_object_format "git@github.com-work:owner/repo.git")" \
+    "remote capability reports SHA-256"
+  assert_eq "sha256" "$(git_resolve_remote_object_format "git@github.com-work:owner/repo.git")" \
+    "resolve falls through to the remote probe"
+
+  unset FAKE_GIT_REMOTE_FORMAT
+  if git_remote_object_format "git@github.com-work:owner/repo.git" >/dev/null 2>&1; then
+    fail "no capability and no refs means unknown"
+  else
+    pass "no capability and no refs means unknown"
+  fi
+
+  # Cache is keyed by URL: a different remote must not reuse the old answer.
+  export FAKE_GIT_REMOTEHASH="sha256"
+  export FAKE_GIT_REMOTEHASHURL="git@github.com-work:owner/repo.git"
+  assert_eq "sha256" "$(git_cached_remote_object_format "git@github.com-work:owner/repo.git")" \
+    "cache returns the stored algorithm"
+  if git_cached_remote_object_format "git@github.com-other:owner/repo.git" >/dev/null 2>&1; then
+    fail "cache is invalidated when the remote URL changes"
+  else
+    pass "cache is invalidated when the remote URL changes"
+  fi
+  unset FAKE_GIT_REMOTEHASH FAKE_GIT_REMOTEHASHURL
+
+  export FAKE_GIT_INIT_FORMAT="sha256"
+  assert_eq "sha256" "$(git_default_object_format)" "init.defaultObjectFormat is honored"
+  unset FAKE_GIT_INIT_FORMAT
+  assert_eq "sha1" "$(git_default_object_format)" "git default is SHA-1"
+
+  unset FAKE_GIT_IS_REPO FAKE_GIT_DIR
+}
+
+test_repo_setup_sha256() {
+  mkdir -p "$GAUTH_SSH_DIR"
+  : >"$GAUTH_SSH_DIR/id_ed25519_work"
+  profile_save work "github.com-work" "Work User" "work@example.com" \
+    "$GAUTH_SSH_DIR/id_ed25519_work" ed25519 || fail "save sha256 profile"
+
+  export FAKE_GIT_LOG="$WORK/sha256-git.log"
+  : >"$FAKE_GIT_LOG"
+  export FAKE_GIT_REMOTE_FORMAT="sha256"
+  export FAKE_GIT_IS_REPO=0
+
+  repo_apply work "https://github.com/owner/repo.git" 1 0 >/dev/null 2>&1 || {
+    fail "repo apply with a SHA-256 remote"
+    unset FAKE_GIT_REMOTE_FORMAT FAKE_GIT_LOG
+    return
+  }
+  pass "repo apply with a SHA-256 remote"
+  assert_ok "git init uses --object-format=sha256" grep -q '^init --object-format=sha256 -b main$' "$FAKE_GIT_LOG"
+  assert_ok "detected algorithm is cached" \
+    grep -q '^config --local gauth.remotehash sha256$' "$FAKE_GIT_LOG"
+
+  # SHA-1 is git's default: passing the flag would break very old git, so it is
+  # only added when the machine defaults to something else.
+  : >"$FAKE_GIT_LOG"
+  export FAKE_GIT_REMOTE_FORMAT="sha1"
+  repo_apply work "https://github.com/owner/repo.git" 1 0 >/dev/null 2>&1 || fail "repo apply with a SHA-1 remote"
+  assert_ok "sha1 init keeps the plain flag-free command" grep -q '^init -b main$' "$FAKE_GIT_LOG"
+  if grep -q 'object-format' "$FAKE_GIT_LOG"; then
+    fail "sha1 init does not force the object format"
+  else
+    pass "sha1 init does not force the object format"
+  fi
+
+  unset FAKE_GIT_REMOTE_FORMAT FAKE_GIT_IS_REPO FAKE_GIT_LOG
+}
+
+test_hash_mismatch_blocks() {
+  mkdir -p "$GAUTH_SSH_DIR"
+  : >"$GAUTH_SSH_DIR/id_ed25519_work"
+  profile_save work "github.com-work" "Work User" "work@example.com" \
+    "$GAUTH_SSH_DIR/id_ed25519_work" ed25519 || fail "save mismatch profile"
+  write_ssh_config
+  sshconfig_upsert "github.com-work" "$GAUTH_SSH_DIR/id_ed25519_work" >/dev/null 2>&1
+
+  export FAKE_GIT_IS_REPO=1
+  export FAKE_GIT_DIR="$WORK/mismatch-repo/.git"
+  mkdir -p "$FAKE_GIT_DIR"
+  export FAKE_GIT_REMOTE_FORMAT="sha256"
+  export FAKE_GIT_OBJECT_FORMAT="sha1"
+  export FAKE_GIT_HAS_COMMITS=1
+  export FAKE_GIT_LOG="$WORK/mismatch-git.log"
+  : >"$FAKE_GIT_LOG"
+
+  local out="" rc=0
+  out="$(repo_apply work "https://github.com/owner/repo.git" 1 0 2>&1)" || rc=$?
+  assert_eq "1" "$rc" "a committed SHA-1 repo pointed at SHA-256 is refused"
+  case "$out" in
+    *"Hash algorithm mismatch"*) pass "mismatch explains the algorithm conflict" ;;
+    *) fail "mismatch explains the algorithm conflict" "$out" ;;
+  esac
+  if grep -q '^init ' "$FAKE_GIT_LOG"; then
+    fail "mismatch does not reinitialize over history"
+  else
+    pass "mismatch does not reinitialize over history"
+  fi
+
+  # Without history the same mismatch is a safe reinitialization.
+  export FAKE_GIT_HAS_COMMITS=0
+  : >"$FAKE_GIT_LOG"
+  rc=0
+  out="$(repo_apply work "https://github.com/owner/repo.git" 1 0 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "an empty SHA-1 repo is switched to SHA-256"
+  case "$out" in
+    *"switched to SHA-256"*) pass "reinitialization is reported" ;;
+    *) fail "reinitialization is reported" "$out" ;;
+  esac
+
+  unset FAKE_GIT_IS_REPO FAKE_GIT_DIR FAKE_GIT_REMOTE_FORMAT FAKE_GIT_OBJECT_FORMAT
+  unset FAKE_GIT_HAS_COMMITS FAKE_GIT_LOG
+}
+
+test_guard_hash_check() {
+  save_repo_profile work "github.com-work" "work@example.com" || fail "save guard hash profile"
+  write_ssh_config
+  sshconfig_upsert "github.com-work" "$GAUTH_SSH_DIR/id_ed25519_work" >/dev/null 2>&1
+
+  export FAKE_GIT_IS_REPO=1
+  export FAKE_GIT_DIR="$WORK/guard-hash/.git"
+  mkdir -p "$FAKE_GIT_DIR"
+  export FAKE_GIT_OBJECT_FORMAT="sha1"
+  export FAKE_GIT_REMOTE_FORMAT="sha256"
+  export FAKE_GIT_PROFILE=work
+  export GAUTH_HOOK_NO_PROMPT=1
+
+  local rc=0 out=""
+  out="$(hook_pre_push origin "git@github.com-work:owner/repo.git" 2>&1)" || rc=$?
+  assert_eq "1" "$rc" "the guard blocks a confirmed hash mismatch"
+  case "$out" in
+    *"Hash algorithm mismatch"*) pass "the guard explains the hash mismatch" ;;
+    *) fail "the guard explains the hash mismatch" "$out" ;;
+  esac
+
+  export GAUTH_SKIP_HASH_CHECK=1
+  assert_ok "GAUTH_SKIP_HASH_CHECK=1 bypasses the hash check" \
+    hook_pre_push origin "git@github.com-work:owner/repo.git"
+  unset GAUTH_SKIP_HASH_CHECK
+
+  # An unreachable remote must never block a push.
+  unset FAKE_GIT_REMOTE_FORMAT
+  export FAKE_GIT_REMOTEHASH="" FAKE_GIT_REMOTEHASHURL=""
+  rc=0
+  out="$(hook_pre_push origin "git@github.com-work:owner/repo.git" 2>&1)" || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    case "$out" in
+      *"Hash algorithm mismatch"*) fail "an unknown remote algorithm does not block on hash" "$out" ;;
+      *) pass "an unknown remote algorithm does not block on hash" ;;
+    esac
+  else
+    pass "an unknown remote algorithm does not block on hash"
+  fi
+
+  unset FAKE_GIT_IS_REPO FAKE_GIT_DIR FAKE_GIT_OBJECT_FORMAT FAKE_GIT_REMOTE_FORMAT FAKE_GIT_PROFILE
+  unset FAKE_GIT_REMOTEHASH FAKE_GIT_REMOTEHASHURL GAUTH_HOOK_NO_PROMPT
+}
+
+test_hash_setting() {
+  assert_eq "auto" "$SETTING_DEFAULT_HASH_ALGORITHM" "hash setting defaults to auto"
+  settings_set default_hash_algorithm sha256 || fail "set hash algorithm"
+  settings_load
+  assert_eq "sha256" "$SETTING_DEFAULT_HASH_ALGORITHM" "persisted hash algorithm"
+  assert_fail "reject bad hash algorithm" settings_set default_hash_algorithm md5
+  settings_set default_hash_algorithm auto >/dev/null 2>&1
 }
 
 # ---------------------------------------------------------------------------
@@ -1006,6 +1263,12 @@ run_test "Clone URL prompt cancel" test_repo_prompt_url_cancel
 run_test "banner and success" test_banner_and_success
 run_test "sudo authentication" test_sudo_auth
 run_test "settings" test_settings
+run_test "hash algorithm setting" test_hash_setting
+run_test "hash algorithm helpers" test_hash_algorithm_helpers
+run_test "remote hash detection" test_remote_hash_detection
+run_test "SHA-256 repository setup" test_repo_setup_sha256
+run_test "hash mismatch blocks" test_hash_mismatch_blocks
+run_test "guard hash check" test_guard_hash_check
 run_test "profiles" test_profiles
 run_test "alias URLs and key layout" test_alias_urls_and_key_layout
 run_test "repository setup" test_repo_setup

@@ -15,7 +15,7 @@
 </p>
 
 [![GitHub](https://img.shields.io/badge/GitHub-View%20on%20GitHub-181717?style=for-the-badge&logo=github)](https://github.com/SVKSharma/gauth)
-[![Version](https://img.shields.io/badge/Version-0.1.1-7aa2f7?style=for-the-badge)](https://github.com/SVKSharma/gauth)
+[![Version](https://img.shields.io/badge/Version-0.1.2-7aa2f7?style=for-the-badge)](https://github.com/SVKSharma/gauth)
 [![Bash](https://img.shields.io/badge/Bash-3.2%2B-4e73df?style=for-the-badge)](https://www.gnu.org/software/bash/)
 
 </div>
@@ -31,6 +31,15 @@
 | 📄 **License** | MIT. See [LICENSE](LICENSE). |
 
 ---
+
+## ✨ What's new in 0.1.2
+
+- **SHA-256 repositories** — GitHub now lets you pick the hash algorithm when you create a repository (SHA-1 or SHA-256). gauth reads the algorithm from the repository you point it at and configures your local repository to match, so a push no longer dies with `the receiving end does not support this repository's hash algorithm`.
+- **Detection, not a question** — you create the repository on GitHub, pick the algorithm there, and paste the URL into gauth. gauth asks GitHub what the repository uses and sets up the local repository to match, for both new and existing repositories.
+- **Empty repositories work** — the algorithm comes from the Git protocol capability exchange, so a freshly created GitHub repository (no commits yet) is detected too.
+- **Safe format switch** — if a local repository has no commits yet, gauth can move an empty SHA-1 `.git` aside and reinitialize it with the right algorithm. If it already has commits, gauth stops and explains your options instead of rewriting history.
+- **Hash check in the pre-push guard** — a confirmed mismatch is blocked before Git fails, with the reason and the two fixes. An unreachable remote never blocks a push.
+- **Hash reporting in doctor** — `gauth doctor` shows your local algorithm, GitHub's algorithm, and whether they match.
 
 ## ✨ What's new in 0.1.1
 
@@ -92,7 +101,7 @@ You will see:
 - **Add profile** — create a new SSH key and Git identity using the wizard.
 - **View saved profiles** — show the names of saved profiles and then inspect the details of one saved profile without changing repo state.
 - **Remove profile** — authenticate with sudo, then archive or reuse an existing key.
-- **Settings** — change defaults such as key type, alias prefix, and branch.
+- **Settings** — change defaults such as key type, alias prefix, branch, and hash algorithm.
 - **Doctor** — check installation health, guard status, and profile readiness.
 - **Help** — show usage information.
 - **Exit** — quit the app.
@@ -337,6 +346,18 @@ When the repository already has a GitHub origin, omit `--repo`; gauth reuses it:
 gauth init --profile work
 ```
 
+### Hash algorithm (SHA-1 vs SHA-256)
+
+GitHub fixes a repository's hash algorithm when the repository is created, and Git cannot push between repositories that disagree. gauth therefore reads the algorithm from GitHub instead of asking:
+
+1. Create the repository on GitHub and choose SHA-1 or SHA-256 there.
+2. Paste the SSH URL into gauth as usual.
+3. gauth detects the algorithm (Git protocol capability, so empty repositories work), then runs `git init --object-format=…` to match, or verifies an existing repository.
+
+`--hash` and the `Hash algorithm` setting are fallbacks for when GitHub cannot be reached; a detected value always wins, because only GitHub's value can be pushed to.
+
+If a local repository already has commits in the other algorithm, gauth stops and explains the two fixes: clone the GitHub repository fresh, or recreate it on GitHub with the matching algorithm. gauth 0.1.2 does not rewrite history between algorithms.
+
 The resulting remote is based on the profile's alias:
 
 ```
@@ -371,7 +392,7 @@ The wizard draws a commit‑graph timeline and records the value chosen at each 
 | Command | Purpose |
 | --- | --- |
 | `gauth` | Interactive menu |
-| `gauth init [--profile NAME] [--repo URL] [--yes] [--no-test]` | Configure the current repository; reuses an existing GitHub origin |
+| `gauth init [--profile NAME] [--repo URL] [--hash auto\|sha1\|sha256] [--yes] [--no-test]` | Configure the current repository; reuses an existing GitHub origin |
 | `gauth clone <url> [dir] [--profile NAME] [--yes] [--no-test]` | Clone a GitHub repository with a profile and install the guard |
 | `gauth profile list` | List configured profiles |
 | `gauth profile add` | Add a profile |
@@ -405,7 +426,7 @@ Host github.com-work
 - Stores defaults in `~/.config/gauth/settings.conf`
 - Writes backups under `~/.local/state/gauth/backups/`
 - Writes ssh-agent environment files under `~/.local/state/gauth/` (`agent.env`, `agent.fish`)
-- Sets **local** Git config only: `user.name`, `user.email`, `remote.origin.url`, and `gauth.profile`
+- Sets **local** Git config only: `user.name`, `user.email`, `remote.origin.url`, `gauth.profile`, and the cached `gauth.remotehash` / `gauth.remotehashurl` used by the hash check
 - Installs a managed `.git/hooks/pre-push` guard that calls `gauth hook pre-push`
 
 > gauth never commits, pushes, changes your global Git identity, or rewrites existing SSH keys without confirmation.
@@ -425,6 +446,9 @@ Before a push is allowed, the guard checks:
 - the repository's selected profile (`gauth.profile`)
 - the profile's SSH alias and key
 - the alias used by the push remote
+- the repository's hash algorithm against GitHub's
+
+If GitHub uses a different hash algorithm than the local repository, the guard blocks the push and explains why, because Git cannot transfer objects between the two. Set `GAUTH_SKIP_HASH_CHECK=1` to bypass this check.
 
 If the remote would use the selected profile's alias, the push continues. If it would use a different alias — or an HTTPS remote — the guard blocks the push, shows the mismatch, and offers the configured profiles. Choosing a profile updates `remote.origin.url` to that profile's alias and asks you to run `git push` again, so the next push actually uses the new SSH alias.
 
@@ -539,6 +563,8 @@ uninstall.sh       sudo-gated complete removal of gauth data, keys, and SSH bloc
 
 - GitHub.com only (not GitHub Enterprise)
 - One SSH key per profile
+- SHA-256 repositories require Git 2.30 or newer
+- gauth detects the hash algorithm; it never converts existing history between SHA-1 and SHA-256
 - No automatic GitHub API key upload; you paste the key in the browser
 - No commit/push automation
 - No shell completion yet

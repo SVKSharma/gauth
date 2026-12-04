@@ -5,7 +5,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")" && pwd -P)"
 DIST="$ROOT/dist"
 OUT="$DIST/gauth"
-VERSION="0.1.1"
+VERSION="0.1.2"
 
 MODULES=(
   common
