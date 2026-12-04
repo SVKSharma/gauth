@@ -154,6 +154,32 @@ hook_identity_warning() {
   fi
 }
 
+# Return 0 when the push may continue, 1 when the hash algorithms are a
+# confirmed mismatch. Unknown is not a failure: a probe can fail because of the
+# network, a missing key, or an old git, and blocking on that would trap pushes
+# that Git would have allowed anyway.
+hook_check_hash_algorithm() {
+  local remote_name="$1"
+  local remote_url="$2"
+  [ "${GAUTH_SKIP_HASH_CHECK:-0}" = "1" ] && return 0
+
+  local local_fmt remote_fmt
+  local_fmt="$(git_local_object_format 2>/dev/null || true)"
+  [ -n "$local_fmt" ] || return 0
+
+  remote_fmt="$(git_resolve_remote_object_format "$remote_url" 2>/dev/null || true)"
+  [ -n "$remote_fmt" ] || return 0
+  [ "$local_fmt" = "$remote_fmt" ] && return 0
+
+  ui_section "Push hash check"
+  ui_kv "Remote" "$remote_name ($remote_url)"
+  ui_kv "This repository" "$(git_object_format_label "$local_fmt")"
+  ui_kv "GitHub repository" "$(git_object_format_label "$remote_fmt")"
+  git_object_format_mismatch_help "$local_fmt" "$remote_fmt"
+  ui_dim "Set GAUTH_SKIP_HASH_CHECK=1 to push anyway."
+  return 1
+}
+
 hook_pre_push() {
   local remote_name="${1:-origin}"
   local remote_url="${2:-}"
@@ -164,6 +190,11 @@ hook_pre_push() {
   [ -n "$remote_url" ] || remote_url="$(git_remote_get_url "$remote_name" 2>/dev/null || true)"
   [ -n "$remote_url" ] || return 0
   git_parse_github_url "$remote_url" || return 0
+
+  # A hash mismatch cannot be fixed by choosing a profile, and Git would fail
+  # the push with an opaque "receiving end does not support" error. Stop here
+  # with the actual explanation.
+  hook_check_hash_algorithm "$remote_name" "$remote_url" || return 1
 
   owner="$GH_OWNER"
   repo="$GH_REPO"
